@@ -74,16 +74,87 @@ class ToolCall(containers.VerticalGroup):
         classes: str | None = None,
     ) -> None:
         self.set_reactive(ToolCall.tool_call, tool_call)
+        self._content_materialized = False
         super().__init__(id=id, classes=classes)
 
+    @staticmethod
+    def _has_renderable_content(
+        tool_call_content: list[protocol.ToolCallContent],
+    ) -> bool:
+        """Check cheaply whether any content item produces widgets when expanded."""
+        for item in tool_call_content:
+            match item:
+                case {"type": "content", "content": {"type": "text", "text": str()}}:
+                    return True
+                case {"type": "diff", "path": _, "newText": _}:
+                    return True
+        return False
+
+    async def _materialize_content(self) -> None:
+        """Lazily build and mount child widgets inside `#tool-content`."""
+        if not self.is_attached or not self.expanded:
+            self._content_materialized = False
+            return
+        tool_call = self.tool_call
+        if tool_call is None:
+            return
+        content: list[protocol.ToolCallContent] = tool_call.get("content", None) or []
+        try:
+            container = self.query_one("#tool-content", containers.VerticalGroup)
+        except NoMatches:
+            self._content_materialized = False
+            return
+
+        widgets = list(self._compose_content(content))
+        if container.children:
+            await container.remove_children()
+        if widgets:
+            await container.mount_all(widgets)
+        self._content_materialized = True
+
+        from toad.widgets.conversation import Conversation
+
+        try:
+            conversation = self.query_ancestor(Conversation)
+        except NoMatches:
+            pass
+        else:
+            self.call_after_refresh(conversation.cursor.update_follow)
+
     async def update_tool_call(self, tool_call: protocol.ToolCall) -> None:
-        """Update the tool call and recompose the widget.
+        """Update the tool call in place, deferring heavy content rendering while collapsed.
 
         Args:
             tool_call: New Tool call data.
         """
         self.tool_call = tool_call
-        await self.recompose()
+        content: list[protocol.ToolCallContent] = tool_call.get("content", None) or []
+        self.set_class(tool_call.get("status") == "failed", "-failed")
+        self.has_content = self._has_renderable_content(content)
+
+        try:
+            self.query_one(ToolCallHeader).update(self.tool_call_header_content)
+        except NoMatches:
+            pass
+
+        was_expanded = self.expanded
+        self.check_expand()
+
+        if self.expanded:
+            if not was_expanded:
+                # watch_expanded already scheduled lazy materialization
+                return
+            await self._materialize_content()
+        elif self._content_materialized:
+            # Drop stale children if previously expanded and later collapsed
+            self._content_materialized = False
+            try:
+                container = self.query_one("#tool-content", containers.VerticalGroup)
+            except NoMatches:
+                pass
+            else:
+                if container.children:
+                    await container.remove_children()
 
     def get_block_menu(self) -> Iterable[MenuItem]:
         if self.expanded:
@@ -118,16 +189,17 @@ class ToolCall(containers.VerticalGroup):
         content: list[protocol.ToolCallContent] = tool_call.get("content", None) or []
 
         self.set_class(tool_call.get("status") == "failed", "-failed")
-
-        self.has_content = False
-        content_update = list(self._compose_content(content))
+        self.has_content = self._has_renderable_content(content)
+        self._content_materialized = False
+        self.check_expand()
 
         yield ToolCallHeader(self.tool_call_header_content, markup=False).with_tooltip(
             "Expand to see full title"
         )
         with containers.VerticalGroup(id="tool-content"):
-            yield from content_update
-        self.check_expand()
+            if self.expanded and self.has_content:
+                yield from self._compose_content(content)
+                self._content_materialized = True
 
     def on_mount(self) -> None:
         self.check_expand()
@@ -190,6 +262,14 @@ class ToolCall(containers.VerticalGroup):
             self.query_one(ToolCallHeader).update(self.tool_call_header_content)
         except NoMatches:
             pass
+        if (
+            self.expanded
+            and self.has_content
+            and not self._content_materialized
+            and self.is_attached
+        ):
+            self._content_materialized = True
+            self.call_later(self._materialize_content)
         from toad.widgets.conversation import Conversation
 
         try:

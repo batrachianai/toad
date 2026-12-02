@@ -664,6 +664,9 @@ class Conversation(containers.Vertical):
 
     async def post_agent_thought(self, thought_fragment: str) -> AgentThought | None:
         """Get or create an agent thought widget."""
+        if not self.app.settings.get("agent.thoughts", bool):
+            return None
+
         from toad.widgets.agent_thought import AgentThought
 
         async with self._post_lock:
