@@ -353,6 +353,36 @@ class Agent(AgentBase):
                         self._context_usage = ContextUsage(used, size)
                 self.update_status_line()
 
+            case {"sessionUpdate": "session_info_update", "title": str() as title}:
+                if title.strip():
+                    with suppress(RuntimeError):
+                        asyncio.get_running_loop().create_task(
+                            self._apply_session_info_title(title)
+                        )
+
+    async def _apply_session_info_title(self, title: str) -> None:
+        """Apply an agent-provided session title unless the user already named the session."""
+        clean_title = title.strip()
+        if not clean_title or clean_title == "New Session":
+            return
+        target = self._message_target
+        if target is None:
+            return
+        try:
+            screen_id = target.screen.id  # type: ignore[attr-defined]
+            details = target.app.session_tracker.get_session(screen_id) if screen_id else None  # type: ignore[attr-defined]
+            if details is not None and details.title.strip() not in {"", "New Session"}:
+                return
+        except Exception:
+            pass
+
+        from toad import messages as toad_messages
+
+        target.post_message(toad_messages.SessionUpdate(name=clean_title))
+        if self.session_pk is not None:
+            with suppress(Exception):
+                await self.set_session_name(clean_title)
+
     def update_status_line(self) -> None:
         """Update the current status line."""
 

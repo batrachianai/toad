@@ -404,11 +404,19 @@ class Conversation(containers.Vertical):
     def update_title(self) -> None:
         """Update the screen title."""
 
+        session_title = getattr(self.screen, "_agent_session_title", None)
+        has_custom_title = (
+            isinstance(session_title, str)
+            and session_title.strip() not in {"", "New Session"}
+        )
         if agent_title := self.agent_title:
             project_path = format_path(self.project_path)
-            self.screen.title = f"{agent_title} {project_path}"
+            base_title = f"{agent_title} {project_path}"
+            self.screen.title = (
+                f"{session_title} — {base_title}" if has_custom_title else base_title
+            )
         else:
-            self.screen.title = ""
+            self.screen.title = session_title if has_custom_title else ""
 
     @property
     def agent_title(self) -> str | None:
@@ -1385,8 +1393,9 @@ class Conversation(containers.Vertical):
                     self._session_pk,
                 )
                 await self.agent.start(self)
+                initial_title = getattr(self.screen, "_agent_session_title", None) or "New Session"
                 self.post_message(
-                    messages.SessionUpdate("New Session", self.agent_title)
+                    messages.SessionUpdate(initial_title, self.agent_title)
                 )
 
             self.call_after_refresh(start_agent)

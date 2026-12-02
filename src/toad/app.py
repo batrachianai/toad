@@ -812,6 +812,36 @@ class ToadApp(App, inherit_bindings=False):
             initial_prompt=message.prompt,
         )
 
+    def _find_open_session_mode(
+        self,
+        *,
+        agent_session_id: str | None = None,
+        session_pk: int | None = None,
+    ) -> str | None:
+        """Return mode_name if a session is already open in an existing tab."""
+        if not agent_session_id and session_pk is None:
+            return None
+        for mode_name, stack in self._screen_stacks.items():
+            if not stack:
+                continue
+            screen = stack[0]
+            screen_sid = getattr(screen, "_agent_session_id", None)
+            screen_pk = getattr(screen, "_session_pk", None)
+            if not screen_sid:
+                try:
+                    conv = getattr(screen, "conversation", None)
+                    if conv is not None and getattr(conv, "agent", None) is not None:
+                        screen_sid = getattr(conv.agent, "session_id", None)
+                        if screen_pk is None:
+                            screen_pk = getattr(conv.agent, "session_pk", None)
+                except Exception:
+                    pass
+            if agent_session_id and screen_sid == agent_session_id:
+                return mode_name
+            if session_pk is not None and screen_pk == session_pk:
+                return mode_name
+        return None
+
     @work
     async def launch_agent(
         self,
@@ -826,14 +856,34 @@ class ToadApp(App, inherit_bindings=False):
         from toad.agent_schema import Agent
         from toad.agents import read_agents
 
+        existing_mode = self._find_open_session_mode(
+            agent_session_id=agent_session_id,
+            session_pk=session_pk,
+        )
+        if existing_mode is not None and existing_mode in self._modes:
+            await self.switch_mode(existing_mode)
+            try:
+                self.screen.conversation.flash("Switched to open session", style="success")  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return
+
         agent: Agent | None = None
+        restored_title: str | None = None
         if session_pk is not None:
             db = DB()
             session = await db.session_get(session_pk)
             if session is not None:
-                meta = json.loads(session["meta_json"])
+                raw_title = session.get("title")
+                if isinstance(raw_title, str) and raw_title.strip() not in {"", "New Session"}:
+                    restored_title = raw_title.strip()
+                meta = json.loads(session["meta_json"]) if session["meta_json"] else {}
                 if agent_data := meta.get("agent_data"):
                     agent = agent_data
+                if project_path is None and (session_cwd := meta.get("cwd")):
+                    cwd_path = Path(session_cwd)
+                    if cwd_path.is_dir():
+                        project_path = cwd_path
 
         if agent is None:
             agents = await read_agents()
@@ -850,13 +900,21 @@ class ToadApp(App, inherit_bindings=False):
                 project_path,
                 agent,
                 agent_session_id,
+                agent_session_title=restored_title,
                 session_pk=session_pk,
                 initial_prompt=initial_prompt,
             ).data_bind(
                 column=ToadApp.column,
                 column_width=ToadApp.column_width,
+                scrollbar=ToadApp.scrollbar,
             )
 
             return screen
 
-        await self.new_session_screen(get_screen)
+        session_details = await self.new_session_screen(get_screen)
+        if restored_title:
+            self.session_tracker.update_session(
+                session_details.mode_name,
+                title=restored_title,
+                subtitle=agent["name"],
+            )
