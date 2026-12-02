@@ -821,6 +821,7 @@ class ToadApp(App, inherit_bindings=False):
         session_pk: int | None = None,
         project_path: Path | None = None,
         initial_prompt: str | None = None,
+        replace_mode: str | None = None,
     ) -> None:
         from toad.screens.main import MainScreen
         from toad.agent_schema import Agent
@@ -859,4 +860,12 @@ class ToadApp(App, inherit_bindings=False):
 
             return screen
 
-        await self.new_session_screen(get_screen)
+        session_details = await self.new_session_screen(get_screen)
+        if (
+            replace_mode
+            and replace_mode != session_details.mode_name
+            and replace_mode in self._modes
+        ):
+            self.session_tracker.close_session(replace_mode)
+            self.update_show_sessions()
+            self.call_later(self.remove_mode, replace_mode)

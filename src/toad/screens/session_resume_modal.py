@@ -126,6 +126,7 @@ class SessionResumeModal(ModalScreen[Session]):
                 cwd,
                 key=str(session["id"]),
             )
+        table.focus()
 
     async def dissmiss_with_session(self, row_key_value: str) -> Session | None:
         try:

@@ -2,7 +2,7 @@ from functools import partial
 from pathlib import Path
 import random
 
-from textual import on
+from textual import on, work
 from textual.app import ComposeResult
 from textual import getters
 from textual.binding import Binding
@@ -73,7 +73,28 @@ class MainScreen(Screen, can_focus=False):
     SESSION_NAVIGATION_GROUP = Binding.Group(description="Sessions")
     BINDINGS = [
         Binding("ctrl+b,f20", "show_sidebar", "Sidebar"),
-        Binding("ctrl+h", "go_home", "Home"),
+        Binding(
+            "ctrl+g,f3,ctrl+h",
+            "go_home",
+            "Home",
+            key_display="^g",
+            priority=True,
+            tooltip="Return to Home screen (Ctrl+G or F3)",
+        ),
+        Binding(
+            "ctrl+r",
+            "resume_session",
+            "Resume",
+            priority=True,
+            tooltip="Resume a previous session",
+        ),
+        Binding(
+            "ctrl+n",
+            "new_session",
+            "New",
+            priority=True,
+            tooltip="Start a new session",
+        ),
         Binding(
             "ctrl+left_square_bracket",
             "session_previous",
@@ -266,6 +287,47 @@ class MainScreen(Screen, can_focus=False):
 
     async def action_go_home(self) -> None:
         await self.app.switch_mode("store")
+
+    def _is_blank_session(self) -> bool:
+        conv = self.conversation
+        return (
+            conv._turn_count == 0
+            and conv.turn != "agent"
+            and len(conv.contents.displayed_children) == 0
+            and self._agent_session_id is None
+        )
+
+    @work
+    async def action_resume_session(self) -> None:
+        from toad.screens.session_resume_modal import SessionResumeModal
+
+        session = await self.app.push_screen_wait(SessionResumeModal())
+        if session is None:
+            return
+        replace_mode = self.id if self._is_blank_session() else None
+        self.app.launch_agent(
+            session["agent_identity"],
+            agent_session_id=session["agent_session_id"],
+            session_pk=session["id"],
+            replace_mode=replace_mode,
+        )
+
+    def action_new_session(self) -> None:
+        agent_identity: str | None = (
+            self._agent["identity"] if self._agent is not None else None
+        )
+        if not agent_identity:
+            favorites = [
+                line.strip()
+                for line in self.app.settings.get("launcher.agents", str).splitlines()
+                if line.strip()
+            ]
+            if favorites:
+                agent_identity = favorites[0]
+        if agent_identity:
+            self.app.launch_agent(agent_identity, project_path=self.project_path)
+        else:
+            self.app.switch_mode("store")
 
     @on(SideBar.Dismiss)
     def on_side_bar_dismiss(self, message: SideBar.Dismiss):
