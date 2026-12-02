@@ -69,7 +69,12 @@ class SessionTracker:
     ) -> SessionDetails:
         session_details = self.sessions[mode_name]
         if title is not None:
-            session_details.title = title
+            # Never overwrite a restored or user-renamed title with the default placeholder
+            if title.strip() not in {"", "New Session"} or session_details.title.strip() in {
+                "",
+                "New Session",
+            }:
+                session_details.title = title
         if subtitle is not None:
             session_details.subtitle = subtitle
         if path is not None:
