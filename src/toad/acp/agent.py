@@ -1,10 +1,12 @@
 import asyncio
 
 from contextlib import suppress
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
 from pathlib import Path
+from time import monotonic
 from typing import Any, cast, NamedTuple
 from copy import deepcopy
 from math import floor
@@ -30,6 +32,141 @@ from toad import constants
 from toad.answer import Answer
 
 PROTOCOL_VERSION = 1
+REPLAY_TAIL_LIMIT = 60
+
+
+@dataclass
+class _ReplayBuffer:
+    """Coalesce ACP `session/load` replay updates in memory before mounting."""
+
+    tail_limit: int = REPLAY_TAIL_LIMIT
+    started_at: float = field(default_factory=monotonic)
+    raw_update_count: int = 0
+    entries: list[tuple[Any, ...]] = field(default_factory=list)
+    tool_call_seen: set[str] = field(default_factory=set)
+    latest_plan: list[protocol.PlanEntry] | None = None
+    latest_commands: list[protocol.AvailableCommand] | None = None
+    latest_mode: str | None = None
+    latest_usage: dict[str, Any] | None = None
+
+    def ingest(self, agent: "Agent", update: protocol.SessionUpdate) -> bool:
+        """Buffer one replay `session/update`. Returns True if handled."""
+        self.raw_update_count += 1
+        kind = update.get("sessionUpdate")
+
+        if kind == "user_message_chunk":
+            content = update.get("content") or {}
+            text = content.get("text")
+            if text:
+                ctype = content.get("type", "text")
+                if self.entries and self.entries[-1][0] == "user" and self.entries[-1][1] == ctype:
+                    self.entries[-1][2].append(text)
+                else:
+                    self.entries.append(("user", ctype, [text]))
+            return True
+
+        if kind == "agent_message_chunk":
+            content = update.get("content") or {}
+            text = content.get("text")
+            if text is not None:
+                ctype = content.get("type", "text")
+                if self.entries and self.entries[-1][0] == "agent" and self.entries[-1][1] == ctype:
+                    self.entries[-1][2].append(text)
+                else:
+                    self.entries.append(("agent", ctype, [text]))
+            return True
+
+        if kind == "agent_thought_chunk":
+            content = update.get("content") or {}
+            text = content.get("text")
+            if text is not None:
+                ctype = content.get("type", "text")
+                if self.entries and self.entries[-1][0] == "thought" and self.entries[-1][1] == ctype:
+                    self.entries[-1][2].append(text)
+                else:
+                    self.entries.append(("thought", ctype, [text]))
+            return True
+
+        if kind == "tool_call":
+            tool_call_id = update.get("toolCallId")
+            if tool_call_id is not None:
+                agent.tool_calls[tool_call_id] = cast(protocol.ToolCall, update)
+                if tool_call_id not in self.tool_call_seen:
+                    self.tool_call_seen.add(tool_call_id)
+                    self.entries.append(("tool_call", tool_call_id))
+            return True
+
+        if kind == "tool_call_update":
+            tool_call_id = update.get("toolCallId")
+            if tool_call_id is not None:
+                if tool_call_id in agent.tool_calls:
+                    current = agent.tool_calls[tool_call_id]
+                    for key, value in update.items():
+                        if value is not None:
+                            current[key] = value  # type: ignore[literal-required]
+                else:
+                    current_tc: protocol.ToolCall = {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tool_call_id,
+                        "title": "Tool call",
+                    }
+                    for key, value in update.items():
+                        if value is not None:
+                            current_tc[key] = value  # type: ignore[literal-required]
+                    agent.tool_calls[tool_call_id] = current_tc
+                if tool_call_id not in self.tool_call_seen:
+                    self.tool_call_seen.add(tool_call_id)
+                    self.entries.append(("tool_call", tool_call_id))
+            return True
+
+        if kind == "plan":
+            entries = update.get("entries")
+            if entries is not None:
+                self.latest_plan = cast(list[protocol.PlanEntry], entries)
+            return True
+
+        if kind == "available_commands_update":
+            commands = update.get("availableCommands")
+            if commands is not None:
+                self.latest_commands = cast(list[protocol.AvailableCommand], commands)
+            return True
+
+        if kind == "current_mode_update":
+            mode_id = update.get("currentModeId")
+            if mode_id is not None:
+                self.latest_mode = cast(str, mode_id)
+            return True
+
+        if kind == "usage_update":
+            if "used" in update and "size" in update:
+                self.latest_usage = cast(dict[str, Any], update)
+            return True
+
+        return False
+
+    def materialize_split(
+        self, agent: "Agent"
+    ) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], int]:
+        """Split coalesced entries into (older_items, tail_items, total_count)."""
+        all_items: list[tuple[str, Any]] = []
+        for entry in self.entries:
+            etype = entry[0]
+            if etype in ("user", "agent", "thought"):
+                text = "".join(entry[2])
+                if etype == "thought" and not text.strip():
+                    continue
+                if etype == "user" and not text:
+                    continue
+                all_items.append((etype, text))
+            elif etype == "tool_call":
+                tc = agent.tool_calls.get(entry[1])
+                if tc is not None:
+                    all_items.append(("tool_call", tc))
+
+        total = len(all_items)
+        if self.tail_limit > 0 and total > self.tail_limit:
+            return all_items[: -self.tail_limit], all_items[-self.tail_limit :], total
+        return [], all_items, total
 
 
 class Mode(NamedTuple):
@@ -168,6 +305,9 @@ class Agent(AgentBase):
 
         self._token_usage: TokenUsage | None = None
         self._context_usage: ContextUsage | None = None
+        self._replay_buffer: _ReplayBuffer | None = None
+        self._log_buffer: list[str] = []
+        self._log_flush_scheduled: bool = False
 
     @property
     def command(self) -> str | None:
@@ -185,36 +325,65 @@ class Agent(AgentBase):
         yield self.command
 
     def log(self, line: str) -> None:
-        """Write text to the agent log file.
+        """Buffer text to be written to the agent log file in batches.
 
         Args:
             line: Text to be logged.
 
         """
-        if self._message_target is not None:
-            self._message_target.call_later(self._log, line)
-
-    async def _log(self, line: str) -> None:
-        """Write text to the agent log file.
-
-        Intended to be called from `log`
-
-        Args:
-            line: Text to be logged.
-        """
-
         if self._message_target is None:
             return
+        # Avoid writing megabytes of per-line historical replay JSON during session/load
+        if self._replay_buffer is not None:
+            return
+        self._enqueue_log(line)
 
-        def write_log(log_file_path: Path, line: str):
-            """Write log in a thread."""
+    def _enqueue_log(self, line: str) -> None:
+        self._log_buffer.append(f"{line.rstrip()}\n")
+        if len(self._log_buffer) >= 64:
+            self._schedule_log_flush(immediate=True)
+        elif not self._log_flush_scheduled:
+            self._schedule_log_flush(immediate=False)
+
+    def _schedule_log_flush(self, *, immediate: bool) -> None:
+        self._log_flush_scheduled = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush_logs_sync()
+            return
+        if immediate:
+            loop.create_task(self._flush_logs())
+        else:
+            loop.call_later(0.25, lambda: loop.create_task(self._flush_logs()))
+
+    def _flush_logs_sync(self) -> None:
+        self._log_flush_scheduled = False
+        if not self._log_buffer:
+            return
+        batch = self._log_buffer[:]
+        self._log_buffer.clear()
+        try:
+            with self._log_file_path.open("at", encoding="utf-8") as log_file:
+                log_file.write("".join(batch))
+        except OSError:
+            pass
+
+    async def _flush_logs(self) -> None:
+        self._log_flush_scheduled = False
+        if not self._log_buffer:
+            return
+        batch = self._log_buffer[:]
+        self._log_buffer.clear()
+
+        def write_batch(log_file_path: Path, lines: list[str]) -> None:
             try:
-                with log_file_path.open("at") as log_file:
-                    log_file.write(f"{line.rstrip()}\n")
+                with log_file_path.open("at", encoding="utf-8") as log_file:
+                    log_file.write("".join(lines))
             except OSError:
                 pass
 
-        await asyncio.to_thread(write_log, self._log_file_path, line)
+        await asyncio.to_thread(write_batch, self._log_file_path, batch)
 
     def get_info(self) -> Content:
         agent_name = self._agent_data["name"]
@@ -276,6 +445,10 @@ class Agent(AgentBase):
 
         https://agentclientprotocol.com/protocol/schema
         """
+
+        if self._replay_buffer is not None:
+            if self._replay_buffer.ingest(self, update):
+                return
 
         match update:
             case {
@@ -650,6 +823,7 @@ class Agent(AgentBase):
 
     async def stop(self) -> None:
         """Gracefully stop the process."""
+        await self._flush_logs()
         if self.session_pk is not None:
             db = DB()
             await db.session_update_last_used(self.session_pk)
@@ -792,9 +966,17 @@ class Agent(AgentBase):
                     if agent_data := meta.get("agent_data"):
                         self._agent_data = agent_data
 
-        with self.request():
-            session_load_response = api.session_load(cwd, [], self.session_id)
-        response = await session_load_response.wait()
+        replay_buffer = _ReplayBuffer(tail_limit=REPLAY_TAIL_LIMIT)
+        self._replay_buffer = replay_buffer
+        try:
+            with self.request():
+                session_load_response = api.session_load(cwd, [], self.session_id)
+            response = await session_load_response.wait()
+            # Drain any jsonrpc tasks scheduled in the same tick as session/load response
+            await asyncio.sleep(0)
+        finally:
+            self._replay_buffer = None
+            await self._flush_replay_buffer(replay_buffer)
 
         if (modes := response.get("modes", None)) is not None:
             current_mode = modes["currentModeId"]
@@ -806,6 +988,55 @@ class Agent(AgentBase):
                 for mode in available_modes
             }
             self.post_message(messages.SetModes(current_mode, modes_update))
+
+    async def _flush_replay_buffer(self, replay_buffer: _ReplayBuffer) -> None:
+        """Mount the compacted tail window into Conversation and retain older pages."""
+        elapsed_ms = (monotonic() - replay_buffer.started_at) * 1000.0
+        older_items, tail_items, total = replay_buffer.materialize_split(self)
+        self._enqueue_log(
+            f"[replay] coalesced {replay_buffer.raw_update_count} updates into "
+            f"{total} blocks; mounted {len(tail_items)} tail blocks "
+            f"({len(older_items)} buffered) in {elapsed_ms:.1f}ms"
+        )
+
+        target = self._message_target
+        if target is not None and hasattr(target, "mount_replay_batch"):
+            if tail_items or older_items:
+                await target.mount_replay_batch(  # type: ignore[attr-defined]
+                    tail_items,
+                    older_items,
+                    total,
+                    page_size=replay_buffer.tail_limit or REPLAY_TAIL_LIMIT,
+                )
+        else:
+            for etype, payload in tail_items:
+                if etype == "user":
+                    self.post_message(messages.UserMessage("text", payload))
+                elif etype == "agent":
+                    self.post_message(messages.Update("text", payload))
+                elif etype == "thought":
+                    self.post_message(messages.Thinking("text", payload))
+                elif etype == "tool_call":
+                    self.post_message(messages.ToolCall(payload))
+
+        if replay_buffer.latest_commands is not None:
+            self.post_message(
+                messages.AvailableCommandsUpdate(replay_buffer.latest_commands)
+            )
+        if replay_buffer.latest_plan is not None:
+            self.post_message(messages.Plan(replay_buffer.latest_plan))
+        if replay_buffer.latest_mode is not None:
+            self.post_message(messages.ModeUpdate(replay_buffer.latest_mode))
+        if replay_buffer.latest_usage is not None:
+            usage = replay_buffer.latest_usage
+            match usage.get("cost"):
+                case {"amount": amount, "currency": currency}:
+                    self._context_usage = ContextUsage(
+                        usage["used"], usage["size"], Cost(amount, currency)
+                    )
+                case _:
+                    self._context_usage = ContextUsage(usage["used"], usage["size"])
+            self.update_status_line()
 
     async def acp_session_prompt(
         self, prompt: list[protocol.ContentBlock]
