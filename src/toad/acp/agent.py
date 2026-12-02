@@ -318,7 +318,9 @@ class Agent(AgentBase):
                             current_tool_call[key] = value
 
                     self.post_message(
-                        messages.ToolCallUpdate(deepcopy(current_tool_call), update)
+                        messages.ToolCallUpdate(
+                            cast(protocol.ToolCall, dict(current_tool_call)), update
+                        )
                     )
                 else:
                     # The agent can send a tool call update, without previously sending the tool call *rolls eyes*
