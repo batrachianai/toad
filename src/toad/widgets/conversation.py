@@ -1327,9 +1327,17 @@ class Conversation(containers.Vertical):
                 "<optional number of lines to preserve>",
             ),
             SlashCommand(
+                "/toad:home",
+                "Return to Home screen",
+            ),
+            SlashCommand(
                 "/toad:rename",
                 "Give the current session a friendly name",
                 "<session name>",
+            ),
+            SlashCommand(
+                "/toad:resume",
+                "Resume a previous session",
             ),
             SlashCommand(
                 "/toad:session-close",
@@ -1892,6 +1900,14 @@ class Conversation(containers.Vertical):
                 )
                 return True
             await self.prune_window(line_count, line_count)
+            return True
+        elif command == "toad:home":
+            if hasattr(self.screen, "action_go_home"):
+                await self.screen.action_go_home()  # type: ignore[attr-defined]
+            return True
+        elif command == "toad:resume":
+            if hasattr(self.screen, "action_resume_session"):
+                self.screen.action_resume_session()  # type: ignore[attr-defined]
             return True
         elif command == "toad:rename":
             name = parameters.strip()

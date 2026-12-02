@@ -168,18 +168,22 @@ Your favorite agents.
     app = getters.app(ToadApp)
     BINDINGS = [
         Binding(
-            "enter",
-            "select",
+            "enter,space",
+            "launch",
+            "Launch",
+            key_display="⏎",
+            tooltip="Launch highlighted agent immediately",
+        ),
+        Binding(
+            "i",
+            "details",
             "Details",
             tooltip="Open agent details",
         ),
-        Binding(
-            "space",
-            "launch",
-            "Launch",
-            tooltip="Launch highlighted agent",
-        ),
     ]
+
+    def action_select(self) -> None:
+        self.action_launch()
 
     def action_details(self) -> None:
         if self.highlighted is None:
