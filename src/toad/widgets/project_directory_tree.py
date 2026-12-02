@@ -1,4 +1,5 @@
 from pathlib import Path
+from time import monotonic
 from typing import Iterable
 
 import asyncio
@@ -32,6 +33,8 @@ This shows the files in your project directory.
         Binding("ctrl+r", "refresh", "Refresh", tooltip="Refresh file view", show=True),
     ]
 
+    RELOAD_COOLDOWN_SECONDS = 1.0
+
     def __init__(
         self,
         path: str | Path,
@@ -42,8 +45,35 @@ This shows the files in your project directory.
         disabled: bool = False,
     ) -> None:
         self.path_filter: PathFilter | None = None
+        self._dirty = False
+        self._loaded_once = False
+        self._last_reload = 0.0
         path = Path(path).resolve() if isinstance(path, str) else path.resolve()
         super().__init__(path, name=name, id=id, classes=classes, disabled=disabled)
+
+    def should_reload_now(self) -> bool:
+        """Return True only when this tree is attached, on the active screen, and visible."""
+        if not self.is_attached or not self.screen.is_active:
+            return False
+        if self.app.has_class("-hide-sidebar"):
+            return False
+        for ancestor in self.ancestors:
+            if getattr(ancestor, "collapsed", False):
+                return False
+        return True
+
+    async def reload(self):  # type: ignore[override]
+        if self._loaded_once:
+            if not self.should_reload_now():
+                self._dirty = True
+                return
+            if (monotonic() - self._last_reload) < self.RELOAD_COOLDOWN_SECONDS:
+                self._dirty = True
+                return
+        self._dirty = False
+        self._last_reload = monotonic()
+        self._loaded_once = True
+        return await super().reload()
 
     async def watch_path(self) -> None:
         """Watch for changes to the `path` of the directory tree.

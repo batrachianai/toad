@@ -15,12 +15,14 @@ from textual import on, work
 from textual.binding import Binding, BindingType
 from textual.content import Content
 from textual.reactive import var, reactive
-from textual.app import App
+from textual.app import App, UnknownModeError
 from textual import events
+from textual.dom import DOMNode
 from textual.signal import Signal
 from textual.timer import Timer
 from textual.notifications import Notify
 from textual.screen import Screen
+from textual.widget import AwaitMount
 
 import toad
 from toad.db import DB
@@ -305,6 +307,7 @@ class ToadApp(App, inherit_bindings=False):
         )
         self._session_tracker = SessionTracker(self.session_update_signal)
         self.temporary_background_screen: Screen | None = None
+        self._style_epoch: int = 0
 
         super().__init__()
         self.project_dir = Path(project_dir or "./").expanduser().resolve()
@@ -635,6 +638,67 @@ class ToadApp(App, inherit_bindings=False):
         self.ansi_theme_dark = DRACULA_TERMINAL_THEME
         self._settings = settings
         self.settings.set_all()
+
+    def update_styles(self, node: DOMNode, animate: bool = True) -> None:
+        if node is self:
+            self._style_epoch += 1
+        super().update_styles(node, animate=animate)
+
+    def refresh_css(self, animate: bool = True) -> None:
+        self._style_epoch += 1
+        super().refresh_css(animate=animate)
+
+    def switch_mode(self, mode: str) -> AwaitMount:
+        """Switch to a mode while skipping redundant full-tree reflow and style passes."""
+        if mode == self._current_mode:
+            return AwaitMount(self.screen, [])
+
+        if mode not in self._modes:
+            raise UnknownModeError(f"No known mode {mode!r}")
+
+        is_new_mode = mode not in self._screen_stacks
+
+        self.delay_update()
+        self.screen.post_message(events.ScreenSuspend())
+        self.screen.refresh()
+
+        if is_new_mode:
+            await_mount = self._init_mode(mode)
+        else:
+            await_mount = AwaitMount(self.screen, [])
+
+        self._current_mode = mode
+        target = self.screen
+
+        if target._css_update_count != self._css_update_count:
+            self.refresh_css()
+
+        self.mode_change_signal.publish(mode)
+        self.screen_change_signal.publish(target)
+
+        needs_reflow = (
+            is_new_mode
+            or not target.stack_updates
+            or target._compositor.size != self.size
+            or bool(target._layout_widgets)
+        )
+        if needs_reflow:
+            target._screen_resized(self.size)
+        else:
+            target.refresh()
+
+        screen_epoch = getattr(target, "_applied_style_epoch", -1)
+        need_styles = (
+            is_new_mode
+            or (screen_epoch != self._style_epoch)
+            or (target._css_update_count != self._css_update_count)
+        )
+        setattr(target, "_applied_style_epoch", self._style_epoch)
+
+        target.post_message(events.ScreenResume(refresh_styles=need_styles))
+        self.log.system(f"{self._current_mode!r} is the current mode")
+        self.log.system(f"{target} is active")
+        return await_mount
 
     async def new_session_screen(
         self, get_screen: Callable[[], Screen]
