@@ -22,10 +22,57 @@ from toad.agent_schema import Agent
 from toad.acp import messages as acp_messages
 
 from toad.widgets.plan import Plan
+from toad.widgets.session_tabs import SessionsTabs
 from toad.widgets.throbber import Throbber
 from toad.widgets.conversation import Conversation
 from toad.widgets.project_directory_tree import ProjectDirectoryTree
 from toad.widgets.side_bar import SideBar
+
+_GC_FROZEN = False
+
+
+class SessionFooter(Footer):
+    """Footer that skips redundant recompose when visible bindings are unchanged."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._last_bindings_signature: tuple[object, ...] | None = None
+
+    def _bindings_signature(self) -> tuple[object, ...]:
+        active_bindings = self.screen.active_bindings
+        sig: list[object] = []
+        for _, binding, enabled, tooltip in active_bindings.values():
+            if binding.show:
+                grp = binding.group
+                sig.append(
+                    (
+                        binding.key,
+                        binding.action,
+                        binding.description,
+                        enabled,
+                        tooltip,
+                        grp.description if grp is not None else None,
+                        grp.compact if grp is not None else None,
+                    )
+                )
+        if self.show_command_palette and self.app.ENABLE_COMMAND_PALETTE:
+            cmd = active_bindings.get(self.app.COMMAND_PALETTE_BINDING)
+            if cmd is not None:
+                _, binding, enabled, tooltip = cmd
+                sig.append(("__cmd__", binding.key, binding.action, enabled, tooltip))
+        return tuple(sig)
+
+    def bindings_changed(self, screen: Screen) -> None:
+        self._bindings_ready = True
+        if not screen.app.app_focus:
+            return
+        if not (self.is_attached and screen is self.screen):
+            return
+        signature = self._bindings_signature()
+        if self._last_bindings_signature == signature and self.children:
+            return
+        self._last_bindings_signature = signature
+        self.call_after_refresh(self.recompose)
 
 
 class ModeProvider(Provider):
@@ -135,6 +182,11 @@ class MainScreen(Screen, can_focus=False):
 
     def _on_screen_resume(self, event: ScreenResume) -> None:
         self.conversation
+        for tabs in self.query(SessionsTabs):
+            tabs.sync_on_resume()
+        for tree in self.query("#project_directory_tree").results(ProjectDirectoryTree):
+            if tree._dirty and tree.should_reload_now():
+                self.call_later(tree.reload)
 
     def compose(self) -> ComposeResult:
         with containers.Center():
@@ -159,7 +211,7 @@ class MainScreen(Screen, can_focus=False):
                 project_path=MainScreen.project_path,
                 column=MainScreen.column,
             )
-        yield Footer()
+        yield SessionFooter()
 
     def run_prompt(self, prompt: str) -> None:
         self.conversation
@@ -238,9 +290,12 @@ class MainScreen(Screen, can_focus=False):
         self.app.call_later(self.app.remove_mode, current_mode)
 
     def on_mount(self) -> None:
-        import gc
+        global _GC_FROZEN
+        if not _GC_FROZEN:
+            import gc
 
-        gc.freeze()
+            gc.freeze()
+            _GC_FROZEN = True
         for tree in self.query("#project_directory_tree").results(DirectoryTree):
             tree.data_bind(path=MainScreen.project_path)
         for tree in self.query(DirectoryTree):

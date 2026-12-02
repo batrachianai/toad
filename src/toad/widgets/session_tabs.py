@@ -89,6 +89,10 @@ class SessionsTabs(Widget):
 
     current_session = reactive("", init=False)
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_mode: str | None = None
+
     def on_mount(self) -> None:
         self.current_session = self.app.current_mode
         self.app.mode_change_signal.subscribe(self, self.handle_mode_change)
@@ -99,15 +103,25 @@ class SessionsTabs(Widget):
         self.call_after_refresh(self.update_underline, self.current_session)
 
     def handle_mode_change(self, mode: str) -> None:
+        if not self.screen.is_active:
+            self._pending_mode = mode
+            return
+        self._pending_mode = None
         self.current_session = mode
+
+    def sync_on_resume(self) -> None:
+        mode = self._pending_mode or self.app.current_mode
+        self._pending_mode = None
+        if mode and self.current_session != mode:
+            self.current_session = mode
+        else:
+            self.update_underline(mode, animate=False)
 
     def watch_current_session(self, old_session: str, new_session: str) -> None:
         self.query(".-current").remove_class("-current")
-        self.query(f"#{new_session}").add_class("-current")
-        if old_session:
-            self.update_underline(old_session, animate=False)
-
-        self.update_underline(new_session, animate=True)
+        if new_session:
+            self.query(f"#{new_session}").add_class("-current")
+        self.update_underline(new_session, animate=False)
 
     def update_underline(self, session: str | None = None, animate: bool = True):
         if not self.is_mounted or not self.is_attached:
