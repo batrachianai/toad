@@ -243,6 +243,19 @@ class CursorContainer(containers.Vertical):
         return strips
 
 
+class LoadMoreBanner(Note):
+    """Clickable top banner to load earlier buffered history blocks."""
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        try:
+            conversation = self.query_ancestor(Conversation)
+        except NoMatches:
+            return
+        if conversation._older_history:
+            conversation.call_later(conversation.load_older_history)
+
+
 class Window(containers.VerticalScroll):
     HELP = """\
 ## Conversation
@@ -258,6 +271,22 @@ This is a view of your conversation with the agent.
 
     def update_node_styles(self, animate: bool = True) -> None:
         pass
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if new_value >= old_value or new_value > 2:
+            return
+        try:
+            conversation = self.query_ancestor(Conversation)
+        except NoMatches:
+            return
+        if (
+            conversation._replay_ready_for_autoload
+            and conversation._older_history
+            and not conversation._loading_older_history
+            and (monotonic() - conversation._last_load_older_at) >= 0.35
+        ):
+            conversation.call_later(conversation.load_older_history)
 
 
 class Conversation(containers.Vertical):
@@ -400,6 +429,14 @@ class Conversation(containers.Vertical):
         self._initial_prompt = initial_prompt
 
         self._post_lock = asyncio.Lock()
+        self._older_history: list[tuple[str, Any]] = []
+        self._total_history_blocks: int = 0
+        self._history_page_size: int = 60
+        self._loading_older_history: bool = False
+        self._last_load_older_at: float = 0.0
+        self._loaded_older_pages: int = 0
+        self._load_more_banner: LoadMoreBanner | None = None
+        self._replay_ready_for_autoload: bool = False
 
     def update_title(self) -> None:
         """Update the screen title."""
@@ -1327,6 +1364,11 @@ class Conversation(containers.Vertical):
                 "<optional number of lines to preserve>",
             ),
             SlashCommand(
+                "/toad:more",
+                "Load earlier history blocks in this session",
+                "<count or all>",
+            ),
+            SlashCommand(
                 "/toad:rename",
                 "Give the current session a friendly name",
                 "<session name>",
@@ -1521,10 +1563,147 @@ class Conversation(containers.Vertical):
         self.call_after_refresh(self.check_prune)
         return widget
 
+    @staticmethod
+    def _banner_content(remaining: int, total: int) -> Content:
+        if remaining > 0:
+            return Content.from_markup(
+                f"[dim]⬆ {remaining} earlier history blocks available (total {total}) — "
+                f"scroll to top, click here, or run [b]/toad:more[/b] to load more[/]"
+            )
+        return Content.from_markup(
+            f"[dim]── Start of session ({total} blocks loaded) ──[/]"
+        )
+
+    @staticmethod
+    def _build_history_widgets(items: list[tuple[str, Any]]) -> list[Widget]:
+        from toad.acp.encode_tool_call_id import encode_tool_call_id
+        from toad.widgets.agent_response import AgentResponse
+        from toad.widgets.agent_thought import AgentThought
+        from toad.widgets.tool_call import ToolCall
+
+        widgets_out: list[Widget] = []
+        for etype, payload in items:
+            if etype == "user":
+                widgets_out.append(UserInput(payload))
+            elif etype == "agent":
+                widgets_out.append(AgentResponse(payload))
+            elif etype == "thought":
+                widgets_out.append(AgentThought(payload))
+            elif etype == "tool_call":
+                tc_id = encode_tool_call_id(payload["toolCallId"])
+                widgets_out.append(ToolCall(payload, id=tc_id))
+        return widgets_out
+
+    async def mount_replay_batch(
+        self,
+        tail_items: list[tuple[str, Any]],
+        older_items: list[tuple[str, Any]],
+        total: int,
+        page_size: int = 60,
+    ) -> None:
+        """Mount the tail window of a replayed session and buffer older blocks for pagination."""
+        if not self.contents.is_attached:
+            return
+
+        if self._loading is not None:
+            await self._loading.remove()
+            self._loading = None
+
+        self._older_history = list(older_items)
+        self._total_history_blocks = total
+        self._history_page_size = max(10, page_size)
+        self._loading_older_history = False
+        self._last_load_older_at = 0.0
+        self._loaded_older_pages = 0
+        self._load_more_banner = None
+        self._replay_ready_for_autoload = False
+
+        widgets_to_mount: list[Widget] = []
+        if older_items:
+            banner = LoadMoreBanner(self._banner_content(len(older_items), total))
+            self._load_more_banner = banner
+            widgets_to_mount.append(banner)
+
+        widgets_to_mount.extend(self._build_history_widgets(tail_items))
+
+        self.new_block()
+        if not widgets_to_mount:
+            return
+
+        with self.app.batch_update():
+            await self.contents.mount_all(widgets_to_mount)
+
+        def _finish_initial_scroll() -> None:
+            self.window.scroll_end(animate=False)
+            self._replay_ready_for_autoload = True
+
+        self.call_after_refresh(_finish_initial_scroll)
+
+    async def load_older_history(
+        self,
+        count: int | None = None,
+        *,
+        preserve_scroll: bool = True,
+    ) -> int:
+        """Prepend the next older page of buffered history without losing scroll position."""
+        if not self._older_history or self._loading_older_history:
+            return 0
+        if not self.contents.is_attached:
+            return 0
+
+        self._loading_older_history = True
+        try:
+            page_size = count if count is not None else self._history_page_size
+            if page_size <= 0 or page_size >= len(self._older_history):
+                chunk = self._older_history[:]
+                self._older_history.clear()
+            else:
+                chunk = self._older_history[-page_size:]
+                del self._older_history[-page_size:]
+
+            new_widgets = self._build_history_widgets(chunk)
+            if not new_widgets:
+                return 0
+
+            old_height = self.contents.virtual_size.height
+            old_scroll_y = self.window.scroll_y
+            banner = self._load_more_banner
+
+            with self.app.batch_update():
+                if banner is not None and banner.is_attached and banner.parent is self.contents:
+                    await self.contents.mount(*new_widgets, after=banner)
+                    banner.update(
+                        self._banner_content(
+                            len(self._older_history), self._total_history_blocks
+                        )
+                    )
+                elif self.contents.children:
+                    await self.contents.mount(*new_widgets, before=self.contents.children[0])
+                else:
+                    await self.contents.mount_all(new_widgets)
+
+            self._loaded_older_pages += 1
+            self._last_load_older_at = monotonic()
+
+            if preserve_scroll:
+                def _restore_scroll_anchor() -> None:
+                    delta = self.contents.virtual_size.height - old_height
+                    if delta > 0:
+                        self.window.scroll_to(y=old_scroll_y + delta, animate=False)
+
+                self.call_after_refresh(_restore_scroll_anchor)
+
+            return len(new_widgets)
+        finally:
+            self._loading_older_history = False
+
     async def check_prune(self) -> None:
         """Check if a prune is required."""
         if self._require_check_prune:
             self._require_check_prune = False
+            # Do not prune while the user is scrolled up reading history or after loading older pages
+            if not self.window.is_vertical_scroll_end or self._loaded_older_pages > 0:
+                return
             low_mark = self.app.settings.get("ui.prune_low_mark", int)
             high_mark = low_mark + self.app.settings.get("ui.prune_excess", int)
             await self.prune_window(low_mark, high_mark)
@@ -1892,6 +2071,30 @@ class Conversation(containers.Vertical):
                 )
                 return True
             await self.prune_window(line_count, line_count)
+            return True
+        elif command == "toad:more":
+            arg = parameters.strip().lower()
+            count: int | None = None
+            if arg == "all":
+                count = 0
+            elif arg:
+                try:
+                    count = max(1, int(arg))
+                except ValueError:
+                    self.notify(
+                        "Expected a number or 'all'",
+                        title="/toad:more",
+                        severity="error",
+                    )
+                    return True
+            loaded = await self.load_older_history(count=count)
+            if loaded > 0:
+                self.flash(
+                    f"Loaded {loaded} earlier blocks ({len(self._older_history)} remaining)",
+                    style="success",
+                )
+            else:
+                self.flash("Already at the start of session", style="default")
             return True
         elif command == "toad:rename":
             name = parameters.strip()
